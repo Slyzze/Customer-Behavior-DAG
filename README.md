@@ -1,102 +1,65 @@
-"""
-Customer Behavior Analysis DAG
-================================
-This Airflow DAG orchestrates an end-to-end pipeline that builds analytical
-objects for monitoring customer engagement, repeat-purchase patterns, and
-cohort retention on an e-commerce platform (e.g. Zalando).
+# Customer Behavior DAG : engagement, RFM et rétention par cohorte
 
-Pipeline overview
------------------
-1. **Stage raw events** – incremental load of click-stream & order events.
-2. **Create session-level metrics** – derives behavioural KPIs per session.
-3. **Aggregate customer metrics** – builds customer-level facts (frequency,
-   recency, monetary value, purchase cadence, etc.).
-4. **Publish reporting view** – exposes a semantic layer for BI tools / OKRs.
+![Airflow](https://img.shields.io/badge/Airflow-2.8+-017CEE?logo=apacheairflow&logoColor=white)
+![Snowflake](https://img.shields.io/badge/Snowflake-SQL-29B5E8?logo=snowflake&logoColor=white)
 
-Airflow DAGs
-------------
-In Airflow, a DAG (Directed Acyclic Graph) defines a workflow as a set of tasks
-with clear dependencies and execution order. This script uses Airflow's
-SQLExecuteQueryOperator to orchestrate SQL-based transformations, typically used
-in ELT pipelines within a modern data stack (e.g., Snowflake + dbt + BI).
+Pipeline Airflow quotidien qui transforme le flux d'événements d'un site e-commerce (pages vues, ajouts au panier, achats) en objets analytiques prêts pour la BI : métriques de session, profil RFM de chaque client, segments de fidélité, statut d'activité et rétention par cohorte.
 
-Each task runs a SQL script, promoting modularity and reusability. The use of
-Task Groups improves readability by logically grouping transformation steps.
+## Orchestration
 
-Prerequisites
--------------
-* Airflow ≥2.8
-* Warehouse connection ID (Snowflake, Redshift, Postgres…)
-* SQL scripts stored under the project’s `sql/` directory (see README).
+```mermaid
+flowchart LR
+    A[load_events_incremental<br/>MERGE idempotent] --> B{check_events_not_empty}
+    subgraph T [transforms]
+        C[session_metrics] --> D[customer_metrics]
+    end
+    subgraph R [reporting]
+        E[customer_behavior_report]
+        F[cohort_retention]
+    end
+    B --> C
+    D --> E
+    D --> F
+```
 
-Usage
------
-Place the file inside your `dags/` folder and create a connection called
-`snowflake_conn_id` (or update `WAREHOUSE_CONN_ID` below). The DAG runs daily
-at 03:00 and has catchup disabled for simplicity.
-"""
+## Objets produits
 
-from __future__ import annotations
+| Objet | Grain | Contenu |
+|---|---|---|
+| `staging.events` | événement | Chargement incrémental de la veille, dédoublonné par `MERGE` sur `event_id` |
+| `analytics.session_metrics` | session | Durée, pages vues, ajouts au panier, achats, chiffre d'affaires, conversion |
+| `analytics.customer_metrics` | client | Fréquence, montant, panier moyen, récence, délai moyen entre deux commandes, taux de conversion |
+| `analytics.customer_behavior_report` | client | Segment (Prospect, New, Returning, VIP) et statut (active, at_risk, churned) |
+| `analytics.cohort_retention` | cohorte × mois | Part des clients d'une cohorte de premier achat qui rachètent N mois plus tard |
 
-from airflow.decorators import dag, task_group
-from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
-from airflow.utils.dates import days_ago
+## Choix techniques
 
-DEFAULT_ARGS = {
-    "owner": "data_platform",
-    "retries": 1,
-    "retry_delay": 300,  # seconds (5 min)
-}
+- **Idempotence** : la date logique `{{ ds }}` pilote le chargement et le `MERGE` évite les doublons, un run peut être relancé sans risque.
+- **Contrôle qualité bloquant** : `SQLCheckOperator` arrête le pipeline si la partition du jour est vide, plutôt que de publier des indicateurs faux.
+- **SQL séparé du Python** : chaque transformation est un fichier versionné et testable, le DAG ne contient que l'orchestration.
+- **Statut d'activité** utile aux équipes CRM : les clients `at_risk` (90 à 180 jours sans achat) sont la cible des campagnes de réactivation.
 
-WAREHOUSE_CONN_ID = "snowflake_conn_id"  # Adjust if using Redshift / Postgres
+## Structure
 
+```
+dags/customer_behavior.py
+sql/
+├── staging/load_events_incremental.sql
+├── checks/events_not_empty.sql
+├── transforms/create_session_metrics.sql
+├── transforms/create_customer_metrics.sql
+└── reporting/{customer_behavior_report,cohort_retention}.sql
+```
 
-@dag(
-    schedule_interval="0 3 * * *",  # Run daily at 03:00 UTC
-    start_date=days_ago(1),
-    catchup=False,
-    default_args=DEFAULT_ARGS,
-    tags=["analytics", "customer_behavior"],
-    description="Builds behavioural metrics and retention KPIs for customers.",
-)
-def customer_behavior():
-    """Main DAG callable."""
+## Lancer
 
-    # 1️⃣ Stage raw session & order events (incremental load)
-    stage_sessions = SQLExecuteQueryOperator(
-        task_id="stage_sessions",
-        conn_id=WAREHOUSE_CONN_ID,
-        sql="sql/staging/load_sessions_incremental.sql",
-    )
+1. Copier `dags/` dans le dossier des DAG et `sql/` dans `/opt/airflow/sql` (ou adapter `template_searchpath`).
+2. Créer une connexion `snowflake_default` (ou modifier `WAREHOUSE_CONN_ID`).
+3. Activer le DAG `customer_behavior` : exécution quotidienne à 3 h UTC.
 
-    # 2️⃣ Transformations grouped for readability
-    with task_group(group_id="transforms") as transforms:
-        # Session-level metrics (per visit)
-        session_metrics = SQLExecuteQueryOperator(
-            task_id="session_metrics",
-            conn_id=WAREHOUSE_CONN_ID,
-            sql="sql/transforms/create_session_metrics.sql",
-        )
+## Évolution possible
 
-        # Customer-level aggregations (RFM, retention, cohorts…)
-        customer_metrics = SQLExecuteQueryOperator(
-            task_id="customer_metrics",
-            conn_id=WAREHOUSE_CONN_ID,
-            sql="sql/transforms/create_customer_metrics.sql",
-        )
+Porter les transformations dans dbt (modèles incrémentaux, tests, documentation) et garder Airflow pour l'orchestration via `dbt build`, comme dans le projet [voix-du-client-nlp](https://github.com/Slyzze/voix-du-client-nlp).
 
-        # Task dependencies inside the group
-        session_metrics >> customer_metrics
-
-    # 3️⃣ Publish semantic/reporting view consumed by BI tools
-    build_report = SQLExecuteQueryOperator(
-        task_id="build_behavior_report",
-        conn_id=WAREHOUSE_CONN_ID,
-        sql="sql/reporting/customer_behavior_report.sql",
-    )
-
-    # DAG dependencies
-    stage_sessions >> transforms >> build_report
-
-
-customer_behavior_dag = customer_behavior()
+---
+Virgile Gasnier · Analytics Engineer · [Portfolio](https://slyzze.github.io)
